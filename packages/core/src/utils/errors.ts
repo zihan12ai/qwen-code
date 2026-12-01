@@ -269,7 +269,7 @@ export function getErrorMessage(error: unknown): string {
  * 1. `error.status` - OpenAI, Anthropic, Gemini SDK errors
  * 2. `error.statusCode` - Some HTTP client libraries
  * 3. `error.response.status` - Axios-style errors
- * 4. `error.error.code` - Nested error objects
+ * 4. `error.error.code` - Nested error objects (number or three-digit string)
  * 5. `HTTP_STATUS/NNN` pattern in `error.message` - SSE-embedded streaming
  *    errors where the SDK never sees a real HTTP status because the stream
  *    opened with 200 OK and the provider signaled the error mid-stream.
@@ -290,8 +290,16 @@ export function getErrorStatus(error: unknown): number | undefined {
     message?: unknown;
   };
 
+  // LiteLLM serializes the status in SSE error bodies as a string.
+  const nestedCode = err.error?.code;
+  const nestedStatus =
+    typeof nestedCode === 'string' &&
+    nestedCode.length === 3 &&
+    /^[1-5]\d{2}$/.test(nestedCode)
+      ? Number(nestedCode)
+      : nestedCode;
   const value =
-    err.status ?? err.statusCode ?? err.response?.status ?? err.error?.code;
+    err.status ?? err.statusCode ?? err.response?.status ?? nestedStatus;
 
   if (typeof value === 'number' && value >= 100 && value <= 599) {
     return value;

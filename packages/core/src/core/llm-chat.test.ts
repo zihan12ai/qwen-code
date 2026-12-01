@@ -77,7 +77,7 @@ import {
 } from '../utils/retry-wait.js';
 import { OpenAIContentGenerator } from './openaiContentGenerator/openaiContentGenerator.js';
 import { EnhancedErrorHandler } from './openaiContentGenerator/errorHandler.js';
-import { APIConnectionTimeoutError } from 'openai';
+import { APIConnectionTimeoutError, APIError as OpenAIAPIError } from 'openai';
 import type { OpenAICompatibleProvider } from './openaiContentGenerator/provider/index.js';
 import {
   DEFAULT_TRUNCATE_TOOL_OUTPUT_LINES,
@@ -8854,6 +8854,127 @@ describe('LlmChat', async () => {
         });
       });
 
+      it('replays a LiteLLM string-code SSE failure when the consumer retracts partial output', async () => {
+        const error = new OpenAIAPIError(
+          undefined,
+          {
+            type: 'internal_server_error',
+            code: '500',
+            message: 'litellm.APIConnectionError: Connection error.',
+          },
+          undefined,
+          new Headers(),
+        );
+        mockStreamsOnce(
+          failStream(error, [{ text: 'Interrupted partial answer' }]),
+          streamOf(stopResponse([{ text: 'Recovered' }])),
+        );
+        const stream = await chat.sendMessageStream(
+          'test-model',
+          { message: 'test' },
+          'litellm-string-code-replay',
+          undefined,
+          { retractDeliveredOutputOnRetry: true },
+        );
+        const events = await collectStreamWithFakeTimers(stream);
+        const calls = streamMock().mock.calls;
+        expect(calls).toHaveLength(2);
+        expect(calls[1]![0].contents).toEqual(calls[0]![0].contents);
+        expect(eventsOfType(events, StreamEventType.RETRY)).toEqual([
+          {
+            type: StreamEventType.RETRY,
+            retryDiagnostics: {
+              kind: 'http',
+              reason: 'server-error',
+              statusCode: 500,
+            },
+          },
+        ]);
+        expectRecoveredHistory();
+      });
+
+      it('continues a LiteLLM failure after a completed tool result without replaying the tool', async () => {
+        const callId = 'call_completed_read';
+        chat.setHistory([
+          userText('Read welcome.txt'),
+          { role: 'model', parts: [fnCall('read_file', {}, callId)] },
+        ]);
+        const result: Part = {
+          functionResponse: {
+            id: callId,
+            name: 'read_file',
+            response: { output: 'Welcome to the gateway onboarding lab.' },
+          },
+        };
+        const error = new OpenAIAPIError(
+          undefined,
+          {
+            type: 'internal_server_error',
+            code: '500',
+            message: 'Connection error.',
+          },
+          undefined,
+          new Headers(),
+        );
+        mockStreamsOnce(
+          failStream(error, [{ text: 'File read. ' }]),
+          streamOf(stopResponse([{ text: 'Here is its content.' }])),
+        );
+        const events = await collectStreamWithFakeTimers(
+          await send([result], 'litellm-tool-result-continuation'),
+        );
+        expectStreamCalls(2);
+        expect(eventsOfType(events, StreamEventType.RETRY)).toEqual([
+          {
+            type: StreamEventType.RETRY,
+            isContinuation: true,
+            retryDiagnostics: {
+              kind: 'http',
+              reason: 'server-error',
+              statusCode: 500,
+            },
+          },
+        ]);
+        const first = requestAt(0).contents as Content[];
+        const resumed = requestAt(1).contents as Content[];
+        expect(resumed.slice(0, first.length)).toEqual(first);
+        expect(resumed.at(-2)?.parts).toEqual([{ text: 'File read. ' }]);
+        expect(resumed.at(-1)?.parts?.[0]?.text).toContain('Resume directly');
+        expect(
+          resumed
+            .flatMap((entry) => entry.parts ?? [])
+            .filter((part) => part.functionResponse)
+            .map((part) => part.functionResponse),
+        ).toEqual([result.functionResponse]);
+        expect(
+          chat
+            .getHistory()
+            .at(-1)
+            ?.parts?.map((part) => part.text ?? '')
+            .join(''),
+        ).toBe('File read. Here is its content.');
+      });
+
+      it('bounds server continuations after partial output', async () => {
+        const error = serverError();
+        streamMock().mockImplementation(async () =>
+          failStream(error, [{ text: 'partial ' }]),
+        );
+        const events = await failedEvents(
+          error,
+          'server-continuation-exhausted',
+          35000,
+        );
+        expectAttempts(events, 4, 3);
+        expect(
+          eventsOfType(events, StreamEventType.RETRY).every(
+            (event) =>
+              event.type === StreamEventType.RETRY &&
+              event.isContinuation === true,
+          ),
+        ).toBe(true);
+      });
+
       it('discards thinking-only output before retrying', async () => {
         const events = await recoverAfter(
           failStream(serverError(), [
@@ -8895,7 +9016,6 @@ describe('LlmChat', async () => {
       );
 
       it.each<{ label: string; parts: Part[] }>([
-        { label: 'text', parts: [{ text: 'Visible partial answer' }] },
         {
           label: 'tool call',
           parts: [fnCall('read_file', {}, 'call_server')],
@@ -8928,31 +9048,35 @@ describe('LlmChat', async () => {
         );
       });
 
-      it('does not replay when an earlier transport attempt already delivered text', async () => {
-        const error = serverError();
+      it('continues a server failure without replaying text from an earlier transport attempt', async () => {
         mockStreamsOnce(
           failStream(socketCut(), [{ text: 'Visible partial answer' }]),
-          failStream(error),
+          failStream(serverError()),
+          streamOf(stopResponse([{ text: ' recovered.' }])),
         );
-        const events = await failedEvents(
-          error,
-          'server-during-continuation',
-          10_000,
+        const events = await collectStreamWithFakeTimers(
+          await send('test', 'server-during-continuation'),
+          10000,
         );
-        expectStreamCalls(2);
-        expect(eventsOfType(events, StreamEventType.RETRY)).toEqual([
-          {
-            type: StreamEventType.RETRY,
-            retryDiagnostics: {
-              kind: 'transport',
-              reason: 'transport-error',
-              transportCode: 'UND_ERR_SOCKET',
-            },
-            isContinuation: true,
-          },
-        ]);
-        expectWarned('Server stream retry not taken', {
-          retryDecision: 'skipped_after_content',
+        expectStreamCalls(3);
+        expect(eventsOfType(events, StreamEventType.RETRY)).toHaveLength(2);
+        expect(
+          eventsOfType(events, StreamEventType.RETRY).every(
+            (event) =>
+              event.type === StreamEventType.RETRY &&
+              event.isContinuation === true,
+          ),
+        ).toBe(true);
+        expect(
+          chat
+            .getHistory()
+            .at(-1)
+            ?.parts?.map((part) => part.text ?? '')
+            .join(''),
+        ).toBe('Visible partial answer recovered.');
+        expectWarned('Server stream continuation scheduled', {
+          retryDecision: 'continue',
+          attempt: 2,
         });
       });
 

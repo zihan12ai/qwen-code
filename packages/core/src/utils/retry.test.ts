@@ -919,6 +919,19 @@ describe('getErrorStatus', () => {
     expect(getErrorStatus({ error: { code: 500 } })).toBe(500);
   });
 
+  it('reads nested string status codes emitted by LiteLLM SSE errors', () => {
+    expect(getErrorStatus({ error: { code: '500' } })).toBe(500);
+    expect(getErrorStatus({ error: { code: '401' } })).toBe(401);
+    expect(getErrorStatus({ status: 403, error: { code: '500' } })).toBe(403);
+  });
+
+  it.each(['099', '600', '5000', '5e2', '500.0', ' 500 ', '500\n', ''])(
+    'does not interpret malformed nested code %j as an HTTP status',
+    (code) => {
+      expect(getErrorStatus({ error: { code } })).toBeUndefined();
+    },
+  );
+
   it('should prefer status over statusCode over response.status over error.code', () => {
     const fromResponse = { response: { status: 502 }, error: { code: 503 } };
     const fromStatusCode = { statusCode: 500, ...fromResponse };

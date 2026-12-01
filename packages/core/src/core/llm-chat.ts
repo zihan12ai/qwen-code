@@ -4814,10 +4814,8 @@ export class LlmChat {
               (isRetryableStatuslessUpstreamError(classification) &&
                 !contextOverflow.isExceeded &&
                 !requestPayloadOverflow.isTooLarge);
-            // Replay admits one class more than continuation does: a server
-            // error raised while reading an established stream (#11634) is
-            // worth re-sending from scratch, but is not a cut this branch may
-            // ask the model to resume from.
+            // Before output, both transport cuts and transient server stream
+            // failures can replay the current model request.
             const isReplayableStreamError =
               isContinuableStreamCut || isServerStreamError;
 
@@ -4944,7 +4942,10 @@ export class LlmChat {
             // resume instruction, and a restart is indistinguishable from a
             // perfect continuation — so append is not safe for it (#13319).
             const canContinueAfterTransportCut =
-              isContinuableStreamCut &&
+              (isContinuableStreamCut ||
+                (isServerStreamError &&
+                  !contextOverflow.isExceeded &&
+                  !requestPayloadOverflow.isTooLarge)) &&
               !replayAdmitsDeliveredContent &&
               !attemptClosedWithOwnOutput &&
               !streamYieldedFunctionCall &&
@@ -4963,19 +4964,24 @@ export class LlmChat {
               pendingTransportPrefix = transportContinuationPrefix;
               const delayMs =
                 STREAM_RETRY_CONFIG.initialDelayMs * transportContinuationCount;
-              debugLogger.warn('Transport stream continuation scheduled', {
-                retryPath: 'stream',
-                retryDecision: 'continue',
-                attempt: transportContinuationCount,
-                maxRetries: STREAM_RETRY_CONFIG.maxContinuationRetries,
-                retryDelayMs: delayMs,
-                errorKind: classification.kind,
-                transportCode: classification.transportCode,
-                classificationReason: classification.reason,
-                providerCode: classification.providerCode,
-                requestId: classification.requestId,
-                deliveredChars: transportContinuationText.length,
-              });
+              debugLogger.warn(
+                isServerStreamError
+                  ? 'Server stream continuation scheduled'
+                  : 'Transport stream continuation scheduled',
+                {
+                  retryPath: 'stream',
+                  retryDecision: 'continue',
+                  attempt: transportContinuationCount,
+                  maxRetries: STREAM_RETRY_CONFIG.maxContinuationRetries,
+                  retryDelayMs: delayMs,
+                  errorKind: classification.kind,
+                  transportCode: classification.transportCode,
+                  classificationReason: classification.reason,
+                  providerCode: classification.providerCode,
+                  requestId: classification.requestId,
+                  deliveredChars: transportContinuationText.length,
+                },
+              );
               // `isContinuation` keeps the UI's text buffer, so the next
               // attempt's chunks append to what is already on screen instead
               // of replacing it. The delivered text and the resume

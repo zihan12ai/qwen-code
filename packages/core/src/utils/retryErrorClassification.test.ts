@@ -103,6 +103,31 @@ const RATE_LIMITED = { diagnosis: 'retryable', reason: 'rate-limit' };
 const ABORTED = { kind: 'abort', diagnosis: 'fail-fast', reason: 'aborted' };
 
 describe('classifyRetryError', () => {
+  it.each([500, 502, 401, 403])(
+    'classifies a LiteLLM SSE string code %i from the real OpenAI SDK',
+    (status) => {
+      const error = new APIError(
+        undefined,
+        {
+          type:
+            status >= 500 ? 'internal_server_error' : 'authentication_error',
+          code: String(status),
+          message: 'Gateway stream failed',
+        },
+        undefined,
+        new Headers(),
+      );
+      expect(error.status).toBeUndefined();
+      expectVerdict(error, {
+        kind: 'http',
+        statusCode: status,
+        diagnosis: status >= 500 ? 'retryable' : 'fail-fast',
+        reason: status >= 500 ? 'server-error' : 'auth-error',
+      });
+      expect(isRetryableUpstreamError(error)).toBe(status >= 500);
+    },
+  );
+
   it('classifies HTTP 429 as retryable rate limiting', () => {
     expectHttp(429, 'Too Many Requests', 'retryable', 'rate-limit');
   });
